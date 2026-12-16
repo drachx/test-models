@@ -29,6 +29,33 @@ LIMIT_KEYWORDS = (
 )
 
 
+def build_context_sizes(
+    pre_100k: list[int],
+    step_after_100k: int = 25000,
+    cap_1m: int = 1000000,
+    step_after_1m: int = 250000,
+    max_ctx: int = 2000000,
+) -> list[int]:
+    sizes = [s for s in pre_100k if s <= 100000 and s <= max_ctx]
+    if 100000 <= max_ctx and 100000 not in sizes:
+        sizes.append(100000)
+    sizes = sorted(set(sizes))
+
+    cur = 100000 + step_after_100k
+    while cur <= min(cap_1m, max_ctx):
+        if cur > sizes[-1] if sizes else True:
+            sizes.append(cur)
+        cur += step_after_100k
+
+    cur = max(cap_1m, 1000000) + step_after_1m
+    while cur <= max_ctx:
+        if cur > sizes[-1] if sizes else True:
+            sizes.append(cur)
+        cur += step_after_1m
+
+    return sizes
+
+
 def build_context_prompt(target_tokens: int, suffix: str) -> str:
     if target_tokens <= 0:
         return suffix
@@ -143,7 +170,6 @@ async def run_parallel_batch(
         "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": prompt}],
     }
-    # All n_reqs are dispatched concurrently so we test true parallel load at this context size.
     sem = asyncio.Semaphore(max(1, n_reqs))
 
     async def call_once():
@@ -172,6 +198,7 @@ def print_summary_report(args, sizes, req_counts, rows, break_point):
     print("=" * 78)
     print(f"Model               : {args.model}")
     print(f"Endpoint            : {args.url}")
+    print(f"Step schedule       : +{args.step_after_100k} after 100k; +{args.step_after_1m} after 1M (max {args.max_ctx})")
     print(f"Context sizes       : {sizes}")
     print(f"Parallel req steps  : {req_counts}")
     print(f"Runs completed      : {len(rows)} cells ({len(ok_rows)} with >=1 success, {len(broken_rows)} broke)")
@@ -215,7 +242,15 @@ async def main():
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--key", default=DEFAULT_KEY)
     parser.add_argument("--suffix", default=DEFAULT_SUFFIX)
-    parser.add_argument("--sizes", default="32768,65536,131072,262144,524288")
+    parser.add_argument(
+        "--sizes",
+        default=None,
+        help="Optional explicit comma-separated sizes; if omitted, uses stepped schedule (+25k after 100k, +250k after 1M)",
+    )
+    parser.add_argument("--pre-100k", default="32768,65536,100000", help="Context sizes up to 100k before +25k steps")
+    parser.add_argument("--step-after-100k", type=int, default=25000, help="Step increment after 100,000 up to 1,000,000")
+    parser.add_argument("--step-after-1m", type=int, default=250000, help="Step increment after 1,000,000")
+    parser.add_argument("--max-ctx", type=int, default=2000000, help="Maximum context size in schedule")
     parser.add_argument("--reqs", default="2,4,6,8,10", help="Comma-separated parallel request counts")
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--timeout", type=float, default=300.0)
@@ -233,7 +268,18 @@ async def main():
     )
     args = parser.parse_args()
 
-    sizes = [int(x.strip()) for x in args.sizes.split(",") if x.strip()]
+    if args.sizes:
+        sizes = [int(x.strip()) for x in args.sizes.split(",") if x.strip()]
+    else:
+        pre_list = [int(x.strip()) for x in args.pre_100k.split(",") if x.strip()]
+        sizes = build_context_sizes(
+            pre_100k=pre_list,
+            step_after_100k=args.step_after_100k,
+            cap_1m=1000000,
+            step_after_1m=args.step_after_1m,
+            max_ctx=args.max_ctx,
+        )
+
     req_counts = [int(x.strip()) for x in args.reqs.split(",") if x.strip()]
     max_conc = max(req_counts) if req_counts else 1
     headers = {"Authorization": f"Bearer {args.key}"}
